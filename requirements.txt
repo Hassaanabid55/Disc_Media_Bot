@@ -1,0 +1,4 @@
+discord.py[voice]
+# davey 0.2 makes discord.py 2.7.1 send audio listeners cannot decrypt (silent bot); unpin once discord.py supports it.
+davey>=0.1.6,<0.2
+yt-dlp[default]
