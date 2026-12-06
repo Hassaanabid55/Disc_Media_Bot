@@ -4,6 +4,8 @@ A small Discord bot that plays music in voice and stage channels from YouTube li
 
 It can also auto-delete messages in chosen channels (this was the separate message-delete-bot): user messages after 1 second, bot messages after 5 seconds.
 
+It can post the free Epic Games Store games in a chosen channel, either as soon as a new one goes free or on a daily or weekly schedule.
+
 ## Commands
 
 Each command works as a slash command (`/play`) or with the `!` prefix (`!play`).
@@ -15,6 +17,21 @@ Each command works as a slash command (`/play`) or with the `!` prefix (`!play`)
 | `/queue` | Shows the queue |
 | `/volume [0-100]` | Sets the volume (kept for later songs), or shows it if you leave out the number |
 | `/stop` | Clears the queue and leaves the channel |
+| `/freegame` | Shows the games that are free on Epic right now |
+| `/help` | Lists all commands and how to use them |
+
+### Settings (need the Manage Server permission)
+
+Settings are saved per server in `settings.json`, so they survive restarts.
+
+| Command | What it does |
+|---|---|
+| `/epicchannel [#channel]` | Sends free game alerts to that channel. Leave it empty to turn alerts off |
+| `/epicschedule <new\|daily\|weekly> [HH:MM] [day]` | When to send alerts. `new` posts each giveaway once, as soon as it goes free (checked every 30 minutes). `daily` and `weekly` post the current free games at that time, in **UTC** (default 17:00, Thursday) |
+| `/autodelete <#channel>` | Turns auto-delete on or off for a channel |
+| `/settings` | Shows this server's settings |
+
+Example: `/epicchannel #free-games` then `/epicschedule weekly 17:00 thursday`. Epic swaps its free games on Thursdays at 16:00 UTC.
 
 Join a voice or stage channel before you use `/play`.
 
@@ -26,7 +43,7 @@ Join a voice or stage channel before you use `/play`.
 2. Open **Bot**, turn on **Message Content Intent**, and copy the token. Keep the token secret.
 3. Open **OAuth2 → URL Generator** and tick:
    - Scopes: `bot` and `applications.commands`
-   - Bot permissions: Connect, Speak, Send Messages, Read Message History, and **Manage Messages** for auto-delete. Add **Mute Members** if you want the bot to speak in stage channels.
+   - Bot permissions: View Channels, Send Messages, **Embed Links** (for `/help`, `/freegame` and game alerts), Connect, Speak, and **Manage Messages** for auto-delete. Add **Mute Members** if you want the bot to speak in stage channels.
 4. Open the generated link and invite the bot to your server.
 
 ### 2. Install the requirements (Windows)
@@ -51,13 +68,9 @@ Put your token in the `.env` file in this folder (it's gitignored):
 
 ```
 DISCORD_TOKEN=your-token-here
-# Optional: comma-separated channel IDs whose messages get auto-deleted
-TARGET_CHANNEL_IDS=123456789012345678,234567890123456789
 # Optional: show the bot as offline
 INVISIBLE=true
 ```
-
-To get a channel ID, turn on **Developer Mode** in Discord (Settings → Advanced), then right-click the channel → **Copy Channel ID**.
 
 Then start the bot from this folder:
 
@@ -72,6 +85,8 @@ The slash commands register when the bot starts. They can take a few minutes to 
 - Discord doesn't let bots join DM or group calls, and bots can't stream video. The bot plays audio only, in server voice and stage channels.
 - Only single Spotify tracks work. Spotify playlist and album links don't.
 - Auto-delete also deletes the bot's own replies in those channels after 5 seconds.
+- A channel can't be both the free game alert channel and an auto-delete channel, or the alerts would vanish.
+- If the bot is offline at a scheduled time, it sends that alert when it comes back.
 - The queue is kept in memory and is lost when the bot restarts.
 - YouTube stream links expire after a few hours, so a song that waits that long in the queue may fail to play.
 - If YouTube playback stops working, update yt-dlp: `.\.venv\Scripts\python -m pip install -U yt-dlp`

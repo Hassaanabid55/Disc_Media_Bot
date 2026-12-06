@@ -12,7 +12,7 @@ This policy covers the Discord bot **Disc-Media-Bot** ("the bot").
 
 ## What the bot stores
 
-Nothing is saved to disk or to a database. While the bot is running, it keeps each server's song queue and volume setting in memory. These are lost when you use `/stop` or when the bot restarts.
+The bot saves each server's settings to a file: the server ID, the IDs of the channels chosen for free game alerts and auto-delete, the alert schedule, and which Epic giveaways were already posted there. It saves no user data and no message content. While the bot is running, it keeps each server's song queue and volume setting in memory. These are lost when you use `/stop` or when the bot restarts.
 
 The bot's console may print the title of a song that fails to play, to help fix errors. These logs are not shared.
 
@@ -20,13 +20,14 @@ The bot's console may print the title of a song that fails to play, to help fix 
 
 - **YouTube:** the bot sends your `/play` search words or link to YouTube to find and stream the song.
 - **Spotify:** when you give a Spotify track link, the bot sends that link to Spotify to get the song's name.
+- **Epic Games:** the bot checks Epic's public free-games list every hour. It sends no user data to Epic.
 - **Discord:** all messages and audio go through Discord, under [Discord's Privacy Policy](https://discord.com/privacy).
 
 The bot does not sell or share data with anyone else, and does not use it for ads or tracking.
 
 ## Removing your data
 
-Use `/stop` to clear your server's queue, or remove the bot from your server. Since the bot keeps nothing permanently, there is nothing else to delete.
+Use `/stop` to clear your server's queue. Turn off free game alerts with `/epicchannel` and auto-delete with `/autodelete`. To have your server's settings deleted completely, open an issue on GitHub (link below).
 
 ## Changes and contact
 

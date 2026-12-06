@@ -2,3 +2,6 @@
 __pycache__/
 .env
 
+settings.json
+settings.json.tmp
+epic_posted.json

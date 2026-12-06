@@ -1,12 +1,16 @@
 import asyncio
 import json
 import os
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Literal
 import urllib.parse
 import urllib.request
 
 import discord
 import yt_dlp
-from discord.ext import commands
+from discord import app_commands
+from discord.ext import commands, tasks
 
 YDL = yt_dlp.YoutubeDL({
     "format": "bestaudio/best", "noplaylist": True, "default_search": "ytsearch", "quiet": True,
@@ -17,12 +21,28 @@ FFMPEG = {"before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay
 
 intents = discord.Intents.default()
 intents.message_content = True
-bot = commands.Bot(command_prefix="!", intents=intents)
+bot = commands.Bot(command_prefix="!", intents=intents, help_command=None,  # our /help replaces the prefix-only default
+                   allowed_mentions=discord.AllowedMentions.none())  # never ping anyone, even if a song title says @everyone
 queues = {}  # guild id -> [(title, stream_url)]
 volumes = {}  # guild id -> 0.0-1.0, kept across songs
-# Auto-delete (merged from message-delete-bot): messages in these channels are deleted after a delay.
-AUTO_DELETE_CHANNELS = set()  # filled from TARGET_CHANNEL_IDS at startup
-USER_DELETE_DELAY, BOT_DELETE_DELAY = 1, 5  # seconds
+USER_DELETE_DELAY, BOT_DELETE_DELAY = 1, 5  # seconds, for auto-delete channels
+EPIC_URL = "https://store-site-backend-static-ipv4.ak.epicgames.com/freeGamesPromotions?locale=en-US&country=US&allowCountries=US"
+DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+# Per-server settings, changed with the settings commands. Keys are guild ids as strings (JSON keys).
+# epic_channel, epic_mode (new/daily/weekly), epic_day, epic_time (HH:MM UTC), epic_posted, epic_last, delete_channels
+SETTINGS_FILE = "settings.json"
+SETTINGS = json.load(open(SETTINGS_FILE, encoding="utf-8")) if os.path.exists(SETTINGS_FILE) else {}
+epic_cache = {"at": 0, "games": []}
+
+
+def guild_settings(guild_id):
+    return SETTINGS.setdefault(str(guild_id), {"epic_mode": "new", "epic_day": "thursday", "epic_time": "17:00", "epic_posted": [], "delete_channels": []})
+
+
+def save_settings():
+    with open(SETTINGS_FILE + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(SETTINGS, f, indent=1)
+    os.replace(SETTINGS_FILE + ".tmp", SETTINGS_FILE)  # a crash mid-write can't wipe the settings
 
 
 def resolve(query):
@@ -55,9 +75,89 @@ def play_next(ctx, announce=True):
         asyncio.run_coroutine_threadsafe(ctx.channel.send(f"Now playing: **{title}**"), bot.loop)
 
 
+def epic_free_games():
+    with urllib.request.urlopen(EPIC_URL, timeout=30) as r:
+        elements = json.load(r)["data"]["Catalog"]["searchStore"]["elements"]
+    games = []
+    for e in elements:
+        offers = [o for g in (e.get("promotions") or {}).get("promotionalOffers", []) for o in g["promotionalOffers"]]
+        # a 0% "discount" setting is how Epic marks a free giveaway; real sales have e.g. 70
+        offer = next((o for o in offers if o["discountSetting"]["discountPercentage"] == 0), None)
+        if not offer:
+            continue
+        slug = next((m["pageSlug"] for m in (e.get("offerMappings") or []) + ((e.get("catalogNs") or {}).get("mappings") or []) if m.get("pageSlug")), None)
+        image = next((i["url"] for i in e["keyImages"] if i["type"] in ("OfferImageWide", "DieselStoreFrontWide")), None)
+        games.append({
+            "key": e["id"] + offer["startDate"],  # same game can be free again in a later week
+            "title": e["title"],
+            "url": f"https://store.epicgames.com/en-US/p/{slug}" if slug else "https://store.epicgames.com/en-US/free-games",
+            "image": image,
+            "ends": int(datetime.fromisoformat(offer["endDate"].replace("Z", "+00:00")).timestamp()),
+        })
+    return games
+
+
+async def current_free_games():
+    if time.time() - epic_cache["at"] > 1800:  # ask Epic at most every 30 minutes
+        epic_cache["games"] = await asyncio.to_thread(epic_free_games)
+        epic_cache["at"] = time.time()
+    return epic_cache["games"]
+
+
+def game_embed(g):
+    embed = discord.Embed(title=g["title"], url=g["url"], description=f"Free on Epic Games until <t:{g['ends']}:F>", color=0x2A2A2A)
+    if g["image"]:
+        embed.set_image(url=g["image"])
+    return embed
+
+
+def last_slot(gs, now):
+    """The most recent scheduled time at or before now, for daily/weekly mode."""
+    h, m = map(int, gs["epic_time"].split(":"))
+    slot = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    if gs["epic_mode"] == "weekly":
+        slot -= timedelta(days=(slot.weekday() - DAYS.index(gs["epic_day"])) % 7)
+    if slot > now:
+        slot -= timedelta(days=7 if gs["epic_mode"] == "weekly" else 1)
+    return slot
+
+
+@tasks.loop(minutes=1)
+async def epic_check():
+    now = datetime.now(timezone.utc)
+    due = [(gid, gs) for gid, gs in SETTINGS.items() if gs.get("epic_channel") and (
+        gs["epic_mode"] == "new" or gs.get("epic_last", "") < last_slot(gs, now).isoformat())]
+    if not due:
+        return
+    try:
+        games = await current_free_games()
+    except Exception as error:  # Epic down or changed: the next minute tries again (after the cache window)
+        epic_cache["at"] = time.time()
+        print(f"Epic free games check failed: {error!r}")
+        return
+    for gid, gs in due:
+        # "new" posts each giveaway once; daily/weekly post everything that's free at the scheduled time
+        to_post = [g for g in games if g["key"] not in gs["epic_posted"]] if gs["epic_mode"] == "new" else games
+        channel = bot.get_channel(gs["epic_channel"])
+        if channel and to_post:
+            try:
+                await channel.send("🎮 **Free on Epic Games!**", embeds=[game_embed(g) for g in to_post[:10]])
+            except discord.HTTPException as error:  # e.g. no permission there; don't stop other servers
+                print(f"Epic post to {gs['epic_channel']} failed: {error!r}")
+        gs["epic_posted"] = sorted(set(gs["epic_posted"]) | {g["key"] for g in to_post})
+        gs["epic_last"] = now.isoformat()
+    save_settings()
+
+
+@epic_check.before_loop
+async def epic_wait():
+    await bot.wait_until_ready()  # get_channel needs the cache filled
+
+
 @bot.event
 async def setup_hook():
     await bot.tree.sync()  # registers the /slash versions of the commands
+    epic_check.start()
 
 
 @bot.listen()
@@ -69,7 +169,7 @@ async def on_ready():
 
 @bot.listen("on_message")  # listen, not event, so prefix commands still run
 async def auto_delete(message):
-    if message.channel.id in AUTO_DELETE_CHANNELS:
+    if message.guild and message.channel.id in SETTINGS.get(str(message.guild.id), {}).get("delete_channels", []):
         await message.delete(delay=BOT_DELETE_DELAY if message.author.bot else USER_DELETE_DELAY)
 
 
@@ -125,6 +225,95 @@ async def volume(ctx, level: int = None):
     await ctx.send(f"Volume set to {level}%.")
 
 
+@bot.hybrid_command(help="Show the games that are free on Epic right now")
+async def freegame(ctx):
+    await ctx.defer()
+    games = await current_free_games()
+    if not games:
+        return await ctx.send("No free games on Epic right now.")
+    await ctx.send(embeds=[game_embed(g) for g in games[:10]])
+
+
+def admin_command(**kwargs):
+    """A server-only hybrid command for Manage Server members or the bot's owner (slash version hidden from others)."""
+    def wrap(func):
+        func = app_commands.default_permissions(manage_guild=True)(func)
+        func = commands.check_any(commands.is_owner(), commands.has_permissions(manage_guild=True))(func)
+        func = commands.guild_only()(func)
+        return bot.hybrid_command(**kwargs)(func)
+    return wrap
+
+
+@admin_command(help="Set the channel for free Epic game alerts; leave it empty to turn alerts off")
+async def epicchannel(ctx, channel: discord.TextChannel = None):
+    gs = guild_settings(ctx.guild.id)
+    if channel and channel.id in gs["delete_channels"]:
+        return await ctx.send(f"{channel.mention} auto-deletes messages, so alerts there would vanish. Pick another channel.")
+    gs["epic_channel"] = channel.id if channel else None
+    save_settings()
+    await ctx.send(f"Free game alerts will go to {channel.mention}." if channel else "Free game alerts turned off.")
+
+
+@admin_command(usage="<new|daily|weekly> [HH:MM in UTC] [day]",
+               help="When to alert: new (as soon as a game goes free), daily or weekly. Example: weekly 17:00 thursday")
+async def epicschedule(ctx, mode: Literal["new", "daily", "weekly"], time_utc: str = "17:00",
+                       day: Literal["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"] = "thursday"):
+    try:
+        time_utc = datetime.strptime(time_utc, "%H:%M").strftime("%H:%M")
+    except ValueError:
+        return await ctx.send("Time must be HH:MM in UTC, for example 17:00.")
+    gs = guild_settings(ctx.guild.id)
+    gs.update(epic_mode=mode, epic_time=time_utc, epic_day=day,
+              epic_last=datetime.now(timezone.utc).isoformat())  # start from the next slot, not one in the past
+    save_settings()
+    await ctx.send(f"Free game alerts: {schedule_text(gs)}.")
+
+
+@admin_command(help="Turn auto-delete on or off for a channel")
+async def autodelete(ctx, channel: discord.TextChannel):
+    gs = guild_settings(ctx.guild.id)
+    if channel.id in gs["delete_channels"]:
+        gs["delete_channels"].remove(channel.id)
+        msg = f"Auto-delete turned off in {channel.mention}."
+    elif channel.id == gs.get("epic_channel"):
+        return await ctx.send(f"{channel.mention} gets the free game alerts, so auto-delete would remove them. Pick another channel.")
+    else:
+        gs["delete_channels"].append(channel.id)
+        msg = f"Auto-delete turned on in {channel.mention}: messages there are deleted after a few seconds."
+    save_settings()
+    await ctx.send(msg)
+
+
+def schedule_text(gs):
+    if gs["epic_mode"] == "new":
+        return "as soon as a new game goes free (checked every 30 minutes)"
+    when = "every day" if gs["epic_mode"] == "daily" else f"every {gs['epic_day'].title()}"
+    return f"{when} at {gs['epic_time']} UTC"
+
+
+@admin_command(name="settings", help="Show this server's bot settings")
+async def show_settings(ctx):
+    gs = guild_settings(ctx.guild.id)
+    channels = ", ".join(f"<#{c}>" for c in gs["delete_channels"]) or "none"
+    alerts = f"<#{gs['epic_channel']}>" if gs.get("epic_channel") else "off"
+    await ctx.send(
+        f"**Free game alerts:** {alerts}\n"
+        f"**Schedule:** {schedule_text(gs)}\n"
+        f"**Auto-delete channels:** {channels}")
+
+
+@bot.hybrid_command(name="help", help="Show all commands and how to use them")
+async def show_help(ctx):
+    lines = {False: [], True: []}
+    for cmd in bot.all_commands.values():  # definition order
+        admin = cmd.app_command.default_permissions is not None
+        lines[admin].append(f"`/{cmd.name} {cmd.signature}`".replace(" `", "`") + f" — {cmd.help}")
+    embed = discord.Embed(title="Commands", color=0x2A2A2A, description=(
+        "\n".join(lines[False]) + "\n\n**Server settings** (need Manage Server)\n" + "\n".join(lines[True])))
+    embed.set_footer(text="<like this> = required, [like this] = optional. Every command also works with ! instead of /.")
+    await ctx.send(embed=embed)
+
+
 @bot.event
 async def on_command_error(ctx, error):
     await ctx.send(f"Error: {error}")
@@ -136,5 +325,4 @@ if __name__ == "__main__":
             k, sep, v = line.strip().partition("=")
             if sep and not k.startswith("#"):
                 os.environ[k.strip()] = v.strip().strip('"')
-    AUTO_DELETE_CHANNELS.update(int(c) for c in os.environ.get("TARGET_CHANNEL_IDS", "").split(",") if c.strip())
     bot.run(os.environ["DISCORD_TOKEN"])
