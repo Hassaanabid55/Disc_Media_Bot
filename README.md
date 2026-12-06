@@ -13,6 +13,7 @@ Each command works as a slash command (`/play`) or with the `!` prefix (`!play`)
 | `/play <YouTube link, Spotify track link, or search words>` | Plays the song now, or adds it to the queue if one is already playing |
 | `/skip` | Skips the current song |
 | `/queue` | Shows the queue |
+| `/volume [0-100]` | Sets the volume (kept for later songs), or shows it if you leave out the number |
 | `/stop` | Clears the queue and leaves the channel |
 
 Join a voice or stage channel before you use `/play`.

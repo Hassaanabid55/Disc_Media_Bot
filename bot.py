@@ -19,6 +19,7 @@ intents = discord.Intents.default()
 intents.message_content = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 queues = {}  # guild id -> [(title, stream_url)]
+volumes = {}  # guild id -> 0.0-1.0, kept across songs
 # Auto-delete (merged from message-delete-bot): messages in these channels are deleted after a delay.
 AUTO_DELETE_CHANNELS = set()  # filled from TARGET_CHANNEL_IDS at startup
 USER_DELETE_DELAY, BOT_DELETE_DELAY = 1, 5  # seconds
@@ -47,7 +48,8 @@ def play_next(ctx, announce=True):
             print(f"Playback error for {title}: {error!r}")
         play_next(ctx)
 
-    ctx.voice_client.play(discord.FFmpegPCMAudio(url, **FFMPEG), after=after)
+    source = discord.PCMVolumeTransformer(discord.FFmpegPCMAudio(url, **FFMPEG), volumes.get(ctx.guild.id, 0.5))
+    ctx.voice_client.play(source, after=after)
     if announce:
         # channel.send, not ctx.send: a slash command's reply token expires after 15 minutes.
         asyncio.run_coroutine_threadsafe(ctx.channel.send(f"Now playing: **{title}**"), bot.loop)
@@ -109,6 +111,18 @@ async def stop(ctx):
 async def queue(ctx):
     q = queues.get(ctx.guild.id)
     await ctx.send("\n".join(f"{i}. {t}" for i, (t, _) in enumerate(q, 1)) if q else "Queue is empty.")
+
+
+@bot.hybrid_command(help="Set volume 0-100, or show it if no number is given")
+async def volume(ctx, level: int = None):
+    if level is None:
+        return await ctx.send(f"Volume: {round(volumes.get(ctx.guild.id, 0.5) * 100)}%")
+    if not 0 <= level <= 100:
+        return await ctx.send("Volume must be between 0 and 100.")
+    volumes[ctx.guild.id] = level / 100
+    if ctx.voice_client and isinstance(ctx.voice_client.source, discord.PCMVolumeTransformer):
+        ctx.voice_client.source.volume = level / 100  # change the song that's playing now
+    await ctx.send(f"Volume set to {level}%.")
 
 
 @bot.event
