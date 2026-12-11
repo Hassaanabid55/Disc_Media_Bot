@@ -1,6 +1,6 @@
 # disc_music_bot
 
-A small Discord bot that plays music in voice and stage channels from YouTube links, YouTube searches, or Spotify track links. Spotify audio is DRM-locked, so a Spotify link is looked up by its song name and played from YouTube.
+A small Discord bot that plays music in voice and stage channels from YouTube links, YouTube searches, or Spotify track, playlist and album links. Spotify audio is DRM-locked, so a Spotify link is looked up by its song name and played from YouTube.
 
 It can also auto-delete messages in chosen channels (this was the separate message-delete-bot): user messages after 1 second, bot messages after 5 seconds.
 
@@ -12,7 +12,7 @@ Each command works as a slash command (`/play`) or with the `!` prefix (`!play`)
 
 | Command | What it does |
 |---|---|
-| `/play <YouTube link, Spotify track link, or search words>` | Plays the song now, or adds it to the queue if one is already playing |
+| `/play <YouTube link, Spotify track/playlist/album link, or search words>` | Plays the song now, or adds it to the queue if one is already playing. A Spotify playlist or album plays on shuffle and repeats until you give another one; songs added to it on Spotify join the shuffle within a minute. Single songs you `/play` go ahead of the playlist |
 | `/skip` | Skips the current song |
 | `/queue` | Shows the queue |
 | `/volume [0-100]` | Sets the volume (kept for later songs), or shows it if you leave out the number |
@@ -83,7 +83,7 @@ The slash commands register when the bot starts. They can take a few minutes to 
 ## Limits
 
 - Discord doesn't let bots join DM or group calls, and bots can't stream video. The bot plays audio only, in server voice and stage channels.
-- Only single Spotify tracks work. Spotify playlist and album links don't.
+- Spotify playlists must be public. Each song is looked up on YouTube when its turn comes, so a song YouTube can't find is skipped with a message. A new playlist starts after the current song; use `/skip` to start it now. YouTube playlist links play only their first video.
 - Auto-delete also deletes the bot's own replies in those channels after 5 seconds.
 - A channel can't be both the free game alert channel and an auto-delete channel, or the alerts would vanish.
 - If the bot is offline at a scheduled time, it sends that alert when it comes back.

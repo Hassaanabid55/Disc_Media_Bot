@@ -1,6 +1,8 @@
 import asyncio
 import json
 import os
+import random
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Literal
@@ -23,7 +25,8 @@ intents = discord.Intents.default()
 intents.message_content = True
 bot = commands.Bot(command_prefix="!", intents=intents, help_command=None,  # our /help replaces the prefix-only default
                    allowed_mentions=discord.AllowedMentions.none())  # never ping anyone, even if a song title says @everyone
-queues = {}  # guild id -> [(title, stream_url)]
+queues = {}  # guild id -> [(title, stream_url)], songs asked for one by one; they play before the playlist
+playlists = {}  # guild id -> {url, songs, upcoming, checked}: the Spotify playlist on shuffle, until another is given
 volumes = {}  # guild id -> 0.0-1.0, kept across songs
 USER_DELETE_DELAY, BOT_DELETE_DELAY = 1, 5  # seconds, for auto-delete channels
 EPIC_URL = "https://store-site-backend-static-ipv4.ak.epicgames.com/freeGamesPromotions?locale=en-US&country=US&allowCountries=US"
@@ -45,8 +48,23 @@ def save_settings():
     os.replace(SETTINGS_FILE + ".tmp", SETTINGS_FILE)  # a crash mid-write can't wipe the settings
 
 
+SPOTIFY_LIST = re.compile(r"open\.spotify\.com/(?:intl-[\w-]+/)?(playlist|album)/(\w+)")
+
+
+def spotify_list(url):
+    """Song names ("title - artists") of a Spotify playlist or album, read from its public embed page."""
+    kind, spotify_id = SPOTIFY_LIST.search(url).groups()
+    req = urllib.request.Request(f"https://open.spotify.com/embed/{kind}/{spotify_id}", headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        page = r.read().decode("utf-8")
+    # shortcut: relies on Spotify's embed page layout (no API key needed); if playlists break, switch to the Spotify Web API.
+    data = json.loads(re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', page).group(1))
+    tracks = data["props"]["pageProps"]["state"]["data"]["entity"]["trackList"]
+    return [f"{t['title']} - {t['subtitle']}".replace("\xa0", " ") for t in tracks]
+
+
 def resolve(query):
-    if "open.spotify.com/track" in query:
+    if re.search(r"open\.spotify\.com/(?:intl-[\w-]+/)?track/", query):
         # Spotify audio is DRM-locked, so look up the track name and play it from YouTube.
         with urllib.request.urlopen("https://open.spotify.com/oembed?url=" + urllib.parse.quote(query, safe="")) as r:
             query = json.load(r)["title"]
@@ -57,11 +75,48 @@ def resolve(query):
     return info["title"], info["url"]
 
 
-def play_next(ctx, announce=True):
-    q = queues.get(ctx.guild.id)
-    if not q or not ctx.voice_client or not ctx.voice_client.is_connected():
+def refresh_playlist(pl):
+    """Pick up songs added to or removed from the Spotify playlist since we last looked."""
+    if time.time() - pl["checked"] < 60:
         return
-    title, url = q.pop(0)
+    pl["checked"] = time.time()
+    try:
+        songs = spotify_list(pl["url"])
+    except Exception as error:  # Spotify unreachable: keep playing what we have
+        print(f"Playlist refresh failed: {error!r}")
+        return
+    pl["upcoming"] = [n for n in pl["upcoming"] if n in songs]
+    for name in songs:
+        if name not in pl["songs"]:
+            pl["upcoming"].insert(random.randint(0, len(pl["upcoming"])), name)
+    pl["songs"] = songs
+
+
+def play_next(ctx, announce=True, tries=0):
+    """Start the next song. Blocking (Spotify/YouTube lookups): call it from a thread, never the event loop."""
+    if not ctx.voice_client or not ctx.voice_client.is_connected():
+        return
+    q, pl = queues.get(ctx.guild.id), playlists.get(ctx.guild.id)
+    if q:
+        title, url = q.pop(0)
+    elif pl:
+        refresh_playlist(pl)
+        if not pl["upcoming"]:  # played them all: shuffle again
+            pl["upcoming"] = random.sample(pl["songs"], len(pl["songs"]))
+        if not pl["upcoming"]:
+            return
+        title, url = pl["upcoming"].pop(0), None
+    else:
+        return
+    if url is None:
+        try:
+            title, url = resolve(title)
+        except Exception as error:
+            print(f"Couldn't find {title}: {error!r}")
+            asyncio.run_coroutine_threadsafe(ctx.channel.send(f"Couldn't find **{title}**, skipping it."), bot.loop)
+            if tries < 10:  # don't spin forever on a playlist YouTube can't find anything from
+                return play_next(ctx, announce, tries + 1)
+            return
 
     def after(error):
         if error:
@@ -73,6 +128,7 @@ def play_next(ctx, announce=True):
     if announce:
         # channel.send, not ctx.send: a slash command's reply token expires after 15 minutes.
         asyncio.run_coroutine_threadsafe(ctx.channel.send(f"Now playing: **{title}**"), bot.loop)
+    return title
 
 
 def epic_free_games():
@@ -173,7 +229,7 @@ async def auto_delete(message):
         await message.delete(delay=BOT_DELETE_DELAY if message.author.bot else USER_DELETE_DELAY)
 
 
-@bot.hybrid_command(help="Play a YouTube/Spotify track link or search YouTube")
+@bot.hybrid_command(help="Play a YouTube link, Spotify track/playlist/album link, or search YouTube")
 async def play(ctx, *, query: str):
     if not ctx.author.voice:
         return await ctx.send("Join a voice or stage channel first.")
@@ -183,13 +239,24 @@ async def play(ctx, *, query: str):
         await channel.connect()
         if isinstance(channel, discord.StageChannel):
             await ctx.guild.me.edit(suppress=False)  # become a speaker (needs Mute Members permission)
-    title, url = await asyncio.to_thread(resolve, query)
-    queues.setdefault(ctx.guild.id, []).append((title, url))
-    if ctx.voice_client.is_playing() or ctx.voice_client.is_paused():
-        await ctx.send(f"Queued: **{title}**")
+    busy = ctx.voice_client.is_playing() or ctx.voice_client.is_paused()
+    if SPOTIFY_LIST.search(query):
+        songs = await asyncio.to_thread(spotify_list, query)
+        if not songs:
+            return await ctx.send("That playlist is empty.")
+        # a new playlist replaces the old one; songs queued one by one stay
+        playlists[ctx.guild.id] = {"url": query, "songs": songs, "upcoming": random.sample(songs, len(songs)), "checked": time.time()}
+        if busy:
+            return await ctx.send(f"Playlist set: {len(songs)} songs on shuffle, starting after the current song. Use /skip to start now.")
+        note = f" (playlist on shuffle, {len(songs)} songs)"
     else:
-        play_next(ctx, announce=False)
-        await ctx.send(f"Now playing: **{title}**")
+        title, url = await asyncio.to_thread(resolve, query)
+        queues.setdefault(ctx.guild.id, []).append((title, url))
+        if busy:
+            return await ctx.send(f"Queued: **{title}**")
+        note = ""
+    title = await asyncio.to_thread(play_next, ctx, False)
+    await ctx.send(f"Now playing: **{title}**{note}" if title else "Couldn't find anything to play.")
 
 
 @bot.hybrid_command(help="Skip the current song")
@@ -202,6 +269,7 @@ async def skip(ctx):
 @bot.hybrid_command(help="Stop, clear the queue and leave")
 async def stop(ctx):
     queues.pop(ctx.guild.id, None)
+    playlists.pop(ctx.guild.id, None)
     if ctx.voice_client:
         await ctx.voice_client.disconnect()
     await ctx.send("Stopped.")
@@ -209,8 +277,16 @@ async def stop(ctx):
 
 @bot.hybrid_command(help="Show the queue")
 async def queue(ctx):
-    q = queues.get(ctx.guild.id)
-    await ctx.send("\n".join(f"{i}. {t}" for i, (t, _) in enumerate(q, 1)) if q else "Queue is empty.")
+    pl = playlists.get(ctx.guild.id)
+    upcoming = [t for t, _ in queues.get(ctx.guild.id, [])] + (pl["upcoming"] if pl else [])
+    if not upcoming:
+        return await ctx.send("Queue is empty.")
+    lines = [f"{i}. {t}" for i, t in enumerate(upcoming[:20], 1)]
+    if len(upcoming) > 20:  # Discord messages max out at 2000 characters
+        lines.append(f"...and {len(upcoming) - 20} more")
+    if pl:
+        lines.append(f"Playlist on shuffle ({len(pl['songs'])} songs, repeats when done).")
+    await ctx.send("\n".join(lines))
 
 
 @bot.hybrid_command(help="Set volume 0-100, or show it if no number is given")
